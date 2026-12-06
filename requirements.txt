@@ -1,0 +1,3 @@
+# The numerical implementations use only the Python standard library.
+# Matplotlib is required only to regenerate the result figures.
+matplotlib>=3.8,<4.0

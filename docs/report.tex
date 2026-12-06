@@ -1,0 +1,323 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{microtype}
+
+\hypersetup{
+    pdftitle={Thread-Based Parallel Numerical Integration},
+    pdfauthor={Concurrent Programming Course Project},
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue,
+    citecolor=blue
+}
+
+\title{\textbf{Thread-Based Parallel Numerical Integration}\\
+\large Composite Trapezoidal Rule and Concurrent Programming}
+\author{Concurrent Programming -- Exercise 3}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This project implements the composite Trapezoidal Rule in serial and
+thread-based parallel forms to approximate the integral of $\sin(x)$ over
+$[0,\pi]$. The parallel implementation uses Python's
+\texttt{ThreadPoolExecutor}. A deliberately incorrect shared-accumulator
+version illustrates a lost-update race condition, while the correct version
+uses worker-local partial sums and a final aggregation step. The report
+examines numerical accuracy, work partitioning, execution time, speedup,
+parallel efficiency, and the limitations imposed by the Global Interpreter
+Lock (GIL).
+\end{abstract}
+
+\section{Introduction}
+
+Numerical integration is a common computational task. When an integral cannot
+be evaluated analytically, or when numerical approximation is required, the
+interval can be divided into smaller subintervals and the area can be
+approximated by simple geometric shapes. The Trapezoidal Rule is especially
+suitable for demonstrating parallel work because the function evaluations at
+different interior points are independent.
+
+The objective is to implement both serial and threaded versions of the
+composite Trapezoidal Rule, compare their numerical accuracy and performance,
+and examine concurrent access to shared data. This exercise uses Python
+threads only; process-based parallelism and MPI are outside the scope of the
+assignment.
+
+\section{Mathematical Formulation}
+
+The required integral is
+\begin{equation}
+    I = \int_0^\pi \sin(x)\,dx = 2.
+\end{equation}
+
+For an interval $[a,b]$ divided into $n$ equal subintervals, the step size is
+\begin{equation}
+    h = \frac{b-a}{n},
+\end{equation}
+and the grid points are
+\begin{equation}
+    x_i = a + ih,\qquad i=0,1,\ldots,n.
+\end{equation}
+
+The composite Trapezoidal Rule is
+\begin{equation}
+    I_n =
+    h\left[
+        \frac{f(x_0)}{2}
+        + \sum_{i=1}^{n-1} f(x_i)
+        + \frac{f(x_n)}{2}
+    \right].
+\end{equation}
+
+For this project, $f(x)=\sin(x)$, $a=0$, and $b=\pi$. The absolute error is
+calculated using
+\begin{equation}
+    E_{\mathrm{abs}} = \left|I_n-I\right|.
+\end{equation}
+
+\section{Implementation}
+
+\subsection{Serial implementation}
+
+The serial implementation evaluates the two endpoints with half weight and
+then accumulates all interior function values in one loop. The final sum is
+multiplied by $h$. Its computational work is $O(n)$ and is performed by one
+thread.
+
+\subsection{Threaded implementation}
+
+The parallel implementation uses \texttt{ThreadPoolExecutor}. The interior
+indices $1,\ldots,n-1$ are divided into contiguous, non-overlapping chunks.
+The chunk sizes differ by at most one index: the first workers receive one
+additional index when the division has a remainder.
+
+Each worker computes a private local sum and returns it. The main thread
+collects the returned partial sums and combines them with the endpoint
+contributions. Since workers do not update a shared accumulator, the correct
+implementation avoids a concurrent read-modify-write operation and does not
+need a lock around the summation.
+
+\subsection{Race-condition demonstration}
+
+The intentionally buggy implementation has several workers update a shared
+accumulator without protecting the read-modify-write sequence. The operation
+is conceptually:
+
+\begin{verbatim}
+observed = shared_total
+shared_total = observed + local_sum
+\end{verbatim}
+
+If multiple workers read the same old value before any of them writes, their
+updates overwrite one another. This is a lost-update race condition.
+
+The demonstration uses a barrier only to align the reads and make the lost
+updates reproducible. The barrier does not protect the shared update and does
+not make the read-modify-write sequence atomic. The safe implementation avoids
+this design by using independent local sums followed by aggregation in the
+main thread.
+
+\section{Work Division and Synchronization}
+
+Work is divided statically before the worker threads begin computation.
+Every worker receives a contiguous range of interior indices. The ranges do
+not overlap, and together they cover every interior index exactly once.
+Distributing the remainder among the first workers keeps chunk sizes balanced.
+
+The safe implementation follows a local-computation pattern:
+\begin{enumerate}
+    \item The main thread calculates the interval width and endpoint terms.
+    \item The interior indices are divided into chunks.
+    \item Each worker computes its own partial sum.
+    \item The main thread combines all partial sums and multiplies by $h$.
+\end{enumerate}
+
+This design prevents workers from concurrently modifying the same variable.
+It is simpler than protecting every update with a lock and avoids lock
+contention in the inner loop.
+
+\section{The Global Interpreter Lock}
+
+In standard CPython builds, the Global Interpreter Lock (GIL) allows only one
+thread at a time to execute Python bytecode within a process. Consequently,
+threading does not generally provide CPU-core parallelism for a
+CPU-bound Python loop. Creating and coordinating additional threads also
+introduces overhead.
+
+The thread-pool implementation is still useful for demonstrating task
+partitioning, worker coordination, local results, and safe aggregation.
+However, the GIL helps explain why increasing the thread count does not
+necessarily reduce execution time for this workload.
+
+\section{Experimental Setup}
+
+The supplied assignment workbook contains measurements for
+\[
+    n\in\{10^3,10^4,10^5,10^6\}
+    \quad\text{and}\quad
+    p\in\{1,2,4,8\}.
+\]
+The exact integral is $2$. Speedup and efficiency are defined as
+\begin{equation}
+    S(p)=\frac{T_1}{T_p},
+    \qquad
+    \eta(p)=\frac{S(p)}{p},
+\end{equation}
+where $T_1$ is the serial execution time and $T_p$ is the execution time
+recorded for $p$ threads.
+
+The values below are transcribed from the supplied workbook. The original
+execution times and speedups are retained. Efficiency is recalculated from
+$\eta(p)=S(p)/p$: the workbook's 8-thread efficiency entries had been divided
+by 4 rather than by 8. The original materials do not state the machine
+configuration, and the workbook provides one timing per configuration.
+Accordingly, these timings are reported as the supplied assignment
+measurements rather than as repeated-run statistical benchmarks.
+
+\section{Numerical Accuracy}
+
+Table~\ref{tab:accuracy} shows the serial approximation and absolute error
+for each interval count.
+
+\begin{table}[H]
+\centering
+\caption{Numerical accuracy of the serial implementation}
+\label{tab:accuracy}
+\begin{tabular}{rrr}
+\toprule
+Intervals ($n$) & Approximation & Absolute error \\
+\midrule
+1,000 & 1.999998355066 & 1.645e-06\\
+10,000 & 1.999999983551 & 1.645e-08\\
+100,000 & 1.999999999000 & 1.645e-10\\
+1,000,000 & 1.999999999998 & 1.593e-12\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The error decreases as the number of subintervals increases. This is
+consistent with the second-order convergence of the composite Trapezoidal
+Rule for a sufficiently smooth integrand. Figure~\ref{fig:error} presents
+the error on logarithmic axes so that the reduction remains visible across
+the full range of interval counts.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{../results/figures/accuracy_error_vs_intervals.png}
+\caption{Absolute error versus number of subintervals}
+\label{fig:error}
+\end{figure}
+
+\section{Performance Results}
+
+Table~\ref{tab:performance} compares the recorded execution times, speedup,
+and corrected efficiency for the largest problem size, $n=10^6$.
+
+\begin{table}[H]
+\centering
+\caption{Performance results for $n=1,000,000$}
+\label{tab:performance}
+\begin{tabular}{rrrr}
+\toprule
+Threads ($p$) & Time (s) & Speedup & Efficiency (\%) \\
+\midrule
+1 & 0.207138 & 1.0000 & 100.00\\
+2 & 0.198052 & 1.0459 & 52.29\\
+4 & 0.199664 & 1.0374 & 25.94\\
+8 & 0.211132 & 0.9811 & 12.26\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For one million intervals, the two-thread measurement is approximately
+$4.59\%$ faster than the serial baseline, while the four-thread measurement
+is approximately $3.74\%$ faster. With eight threads, the recorded execution
+time is higher than the serial time, giving a speedup below one. These small
+differences should be interpreted cautiously because the supplied workbook
+contains only one timing for each configuration and does not record the
+hardware environment.
+
+Figures~\ref{fig:time} and~\ref{fig:speedup} compare the execution time and
+speedup for the same problem size and therefore use a consistent data slice.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{../results/figures/execution_time_vs_threads.png}
+\caption{Recorded execution time versus thread count for $n=10^6$}
+\label{fig:time}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{../results/figures/speedup_vs_threads.png}
+\caption{Speedup versus thread count for $n=10^6$}
+\label{fig:speedup}
+\end{figure}
+
+The corrected efficiency values are shown in Figure~\ref{fig:efficiency}.
+Efficiency decreases as the number of threads increases because the measured
+speedup does not grow proportionally with the worker count.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{../results/figures/efficiency_vs_threads.png}
+\caption{Parallel efficiency versus thread count for $n=10^6$}
+\label{fig:efficiency}
+\end{figure}
+
+\section{Discussion}
+
+The numerical results approach the exact value of $2$ as $n$ increases.
+This confirms that the implementation applies the Trapezoidal Rule
+consistently for the tested interval counts.
+
+The performance measurements do not show scalable speedup as more threads
+are added. The two- and four-thread runs are slightly faster than the serial
+baseline in the supplied measurements, but the eight-thread run is slower.
+The GIL, thread-management overhead, and the short duration of the smaller
+experiments can all affect observed timings. Repeated measurements on a
+documented machine are needed before drawing strong conclusions about small
+performance differences.
+
+The safe parallel implementation avoids shared-state updates by returning
+worker-local partial sums. The buggy version demonstrates why a shared
+read-modify-write operation must be protected or redesigned. For this
+summation, local aggregation is the simpler approach.
+
+\section{Reproducibility and Limitations}
+
+The repository includes a benchmark script that performs a warm-up and then
+uses the median of repeated runs. It also records Python, operating-system,
+and logical-CPU information. Running this script on a target machine can
+produce a more defensible performance comparison than the single timing
+values in the original workbook.
+
+The supplied assignment measurements are preserved in
+\texttt{results/assignment\_measurements.csv}. Their execution times have not
+been replaced with measurements from another computer. Only the incorrect
+8-thread efficiency calculations have been corrected.
+
+\clearpage
+\section{Conclusion}
+
+This project implements the composite Trapezoidal Rule in serial and
+thread-based forms, demonstrates a lost-update race condition, and applies
+local partial sums to produce a safe parallel reduction. The experiments
+show that numerical accuracy improves with increasing interval count, while
+the Python thread-pool implementation does not achieve consistent speedup
+for this CPU-bound workload. The results illustrate both the value of
+parallel decomposition and the practical limitations of Python threading
+under the GIL.
+
+\end{document}
